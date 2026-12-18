@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import random
+import threading
 import time
 from typing import Any
 
@@ -21,8 +22,33 @@ logger = logging.getLogger(__name__)
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 GEMINI_CHAT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 
-DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEPRECATED_GROQ_MODELS = {"llama-3.1-8b-instant"}
+
+DEFAULT_TIMEOUT_SECONDS = 10.0
+DEFAULT_CACHE_TTL_SECONDS = 120.0
+TRANSIENT_STATUS_CODES = {502, 503}
+
+_CACHE_LOCK = threading.Lock()
+_COMMENTARY_CACHE: dict[tuple[Any, ...], tuple[float, LLMAnalysisResponse]] = {}
+
+
+def _clear_commentary_cache() -> None:
+    """Clear in-memory LLM response cache (used in tests)."""
+    with _CACHE_LOCK:
+        _COMMENTARY_CACHE.clear()
+
+
+def _resolve_float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+        return value if value > 0 else default
+    except ValueError:
+        return default
 
 
 def _resolve_llm_target(api_key: str) -> tuple[str, str]:
@@ -34,9 +60,12 @@ def _resolve_llm_target(api_key: str) -> tuple[str, str]:
         base_url = GEMINI_CHAT_URL if is_gemini_key else GROQ_CHAT_URL
 
     configured_model = os.environ.get("LLM_MODEL", "").strip()
-    if is_gemini_key and (not configured_model or configured_model == DEFAULT_GROQ_MODEL):
-        model = DEFAULT_GEMINI_MODEL
-    elif configured_model:
+    if is_gemini_key:
+        if not configured_model or configured_model in DEPRECATED_GROQ_MODELS or configured_model == DEFAULT_GROQ_MODEL:
+            model = DEFAULT_GEMINI_MODEL
+        else:
+            model = configured_model
+    elif configured_model and configured_model not in DEPRECATED_GROQ_MODELS:
         model = configured_model
     else:
         model = DEFAULT_GROQ_MODEL
@@ -80,6 +109,22 @@ def _build_grounded_messages(
     ]
 
 
+def _build_cache_key(
+    symbol: CanonicalSymbol,
+    feed: FeedType,
+    model: str,
+    analysis: AnalysisResponse | None,
+) -> tuple[Any, ...]:
+    return (
+        symbol,
+        feed,
+        model,
+        analysis.granularity if analysis else None,
+        analysis.month if analysis else None,
+        round(analysis.latest_close, 6) if analysis else None,
+    )
+
+
 def generate_llm_commentary(
     symbol: CanonicalSymbol,
     feed: FeedType = "spot",
@@ -96,13 +141,23 @@ def generate_llm_commentary(
         )
 
     base_url, model = _resolve_llm_target(api_key)
+    cache_ttl = _resolve_float_env("LLM_CACHE_TTL_SECONDS", DEFAULT_CACHE_TTL_SECONDS)
+    cache_key = _build_cache_key(symbol=symbol, feed=feed, model=model, analysis=analysis)
+
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _COMMENTARY_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < cache_ttl:
+            return cached[1]
+
+    timeout_seconds = _resolve_float_env("LLM_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)
     payload: dict[str, Any] = {
         "model": model,
         "messages": _build_grounded_messages(symbol=symbol, feed=feed, analysis=analysis),
         "temperature": 0.2,
-        "max_tokens": 1024,
+        "max_tokens": 512,
     }
-    if base_url == GEMINI_CHAT_URL or model.startswith("gemini-4"):
+    if base_url == GEMINI_CHAT_URL or model.startswith(("gemini-4", "openai/gpt-oss")):
         payload["reasoning_effort"] = "low"
 
     try:
@@ -115,18 +170,18 @@ def generate_llm_commentary(
                         "Content-Type": "application/json",
                     },
                     json=payload,
-                    timeout=12.0,
+                    timeout=timeout_seconds,
                 )
             except httpx.RequestError as exc:
                 if attempt == 2:
                     raise
                 logger.warning("Optional LLM transient request failure %s (attempt %s/3)", type(exc).__name__, attempt + 1)
-                time.sleep((2 ** attempt) + random.uniform(0, 0.5))
+                time.sleep(0.5 * (2 ** attempt) + random.uniform(0, 0.25))
                 continue
-            if response.status_code != 503 or attempt == 2:
+            if response.status_code not in TRANSIENT_STATUS_CODES or attempt == 2:
                 break
-            logger.warning("Optional LLM upstream HTTP 503 (attempt %s/3)", attempt + 1)
-            time.sleep((2 ** attempt) + random.uniform(0, 0.5))
+            logger.warning("Optional LLM upstream HTTP %s (attempt %s/3)", response.status_code, attempt + 1)
+            time.sleep(0.5 * (2 ** attempt) + random.uniform(0, 0.25))
         response.raise_for_status()
         data = response.json()
         choices = data.get("choices") or []
@@ -139,12 +194,15 @@ def generate_llm_commentary(
         if not content:
             raise ValueError("Empty LLM commentary response")
 
-        return LLMAnalysisResponse(
+        result = LLMAnalysisResponse(
             enabled=True,
             symbol=symbol,
             commentary=content,
             model=str(data.get("model") or model),
         )
+        with _CACHE_LOCK:
+            _COMMENTARY_CACHE[cache_key] = (time.monotonic(), result)
+        return result
     except httpx.HTTPStatusError as exc:
         logger.warning("Optional LLM upstream HTTP error %s for %s/%s", exc.response.status_code, symbol, feed)
         return LLMAnalysisResponse(
