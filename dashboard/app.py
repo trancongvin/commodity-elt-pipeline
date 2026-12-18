@@ -1,18 +1,22 @@
 """Commodity dashboard backed by the shared FastAPI contract."""
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import os
+from html import escape
+from pathlib import Path
 
 import httpx
 import plotly.graph_objects as go
 import streamlit as st
 
 API_BASE_URL = os.environ.get("API_BASE_URL", "https://commodity-elt-pipeline.onrender.com").rstrip("/")
-ASSET_LABELS = {"Gold (XAU/USD)": "GOLD", "NatGas (NG)": "NATGAS", "Oil (WTI)": "OIL"}
-TIMEFRAME_LABELS = {"12 hr": "12h", "Daily": "daily", "Weekly": "weekly", "Monthly": "monthly"}
-FEED_MODES = {"Spot Commodity (Sifting.io primary)": "spot", "ETF Proxy (Alpaca primary)": "etf"}
+ASSETS = {"Gold": "GOLD", "Natural Gas": "NATGAS", "Crude Oil": "OIL"}
+TICKERS = {"GOLD": "XAU/USD", "NATGAS": "NG", "OIL": "WTI"}
+TIMEFRAMES = {"12h": "12h", "Daily": "daily", "Weekly": "weekly", "Monthly": "monthly"}
+FEEDS = {"Spot": "spot", "ETF": "etf"}
 SPOT_UNITS = {"GOLD": "USD/oz", "NATGAS": "USD/MMBtu", "OIL": "USD/bbl"}
 ETF_TICKERS = {"GOLD": "GLD", "NATGAS": "UNG", "OIL": "USO"}
 
@@ -30,11 +34,11 @@ def api_request(path: str, params: dict | None = None, payload: dict | None = No
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404 and path == "/api/v1/analysis":
             return {}
-        raise RuntimeError(f"API {path} trả lỗi HTTP {exc.response.status_code}.") from exc
+        raise RuntimeError(f"The API returned HTTP {exc.response.status_code} for {path}.") from exc
     except httpx.RequestError as exc:
-        raise RuntimeError(f"Không thể kết nối API {path}: {exc}") from exc
+        raise RuntimeError(f"Could not connect to the API at {path}. {exc}") from exc
     except ValueError as exc:
-        raise RuntimeError(f"API {path} trả dữ liệu không hợp lệ: {exc}") from exc
+        raise RuntimeError(f"The API returned invalid data for {path}. {exc}") from exc
 
 
 def format_number(value, suffix: str = "") -> str:
@@ -50,98 +54,214 @@ def rows_to_csv(rows: list[dict]) -> bytes:
     return output.getvalue().encode("utf-8-sig")
 
 
-st.set_page_config(page_title="Commodity ELT Dashboard", layout="wide")
-st.title("Gold / NatGas / Oil — ELT Market Dashboard")
-selected_asset = st.radio("Select Commodity", list(ASSET_LABELS), horizontal=True)
-symbol = ASSET_LABELS[selected_asset]
-left, right = st.columns([1, 3], gap="large")
-with left:
-    st.subheader("Filters")
-    feed = FEED_MODES[st.radio("Graph Feed Mode", list(FEED_MODES))]
-    timeframe_label = st.radio("Timeframe", list(TIMEFRAME_LABELS), index=1)
-    granularity = TIMEFRAME_LABELS[timeframe_label]
-    st.caption(f"API: {API_BASE_URL}")
-    if st.button("Refresh data"):
-        st.rerun()
+@st.cache_data(ttl=60, show_spinner=False, max_entries=128)
+def fetch(path, params=None):
+    return api_request("/api/v1/" + path, params)
+
+
+def icon(svg, css_class=""):
+    svg = svg.replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg" ', 1)
+    encoded = base64.b64encode(svg.encode()).decode()
+    return f'<img alt="" class="{css_class}" src="data:image/svg+xml;base64,{encoded}">'
+
+
+def sparkline(values, color, key):
+    values = [v for v in values if v is not None]
+    if len(values) < 2:
+        return ""
+    low = min(values)
+    span = max(values) - low
+    coords = " ".join(
+        f"{i * 100 / (len(values)-1):.1f},{33 - 29 * (v-low)/span if span else 18:.1f}"
+        for i, v in enumerate(values)
+    )
+    return icon(f"""<svg aria-hidden="true" viewBox="0 0 100 42" >
+    <defs><linearGradient id="{key}" x2="0" y2="1">
+    <stop stop-color="{color}" stop-opacity=".22"/><stop offset="1" stop-color="{color}" stop-opacity="0"/>
+    </linearGradient></defs><polygon points="0,42 {coords} 100,42" fill="url(#{key})"/>
+    <polyline points="{coords}" stroke="{color}" stroke-width="1.7" stroke-linejoin="round" fill="none"/></svg>""", "spark")
+
+
+def overview(data, points, unit):
+    change = data.get("period_return_pct")
+    trend = data.get("trend_signal")
+    closes = [p["close"] for p in points]
+    returns = [(v / closes[0] - 1) * 100 for v in closes] if closes and closes[0] else []
+    cards = [
+        ("Latest close", format_number(data.get("latest_close")), escape(unit), closes, "#589aff",
+         "M5 3v18M2 8h6v8H2zM17 2v20M14 5h6v9h-6z"),
+        ("Period return", f"{change:+.2f}%" if change is not None else "—", "", returns,
+         "#ff7688" if change and change < 0 else "#3edbb0",
+         "M5 19 19 5M6 4a3 3 0 1 0 .1 0M18 14a3 3 0 1 0 .1 0"),
+        ("Volatility", format_number(data.get("rolling_volatility"), "%"), "",
+         [p.get("volatility") for p in points], "#8abaff", "M1 12h5l4-9 4 18 4-9h5"),
+        ("Trend", escape(trend or "—"), "", [p.get("ma_7") for p in points],
+         {"Bearish": "#ff7688", "Bullish": "#3edbb0"}.get(trend, "#b9c9e0"),
+         "M2 6l7 7 5-5 8 10m-7 0h7v-7" if trend == "Bearish" else "M2 18l7-7 5 5 8-10m-7 0h7v7"),
+    ]
+    html = ""
+    for i, (label, value, suffix, series, color, path) in enumerate(cards):
+        glyph = icon(f"""<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="{color}"
+        stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="{path}"/></svg>""")
+        html += f"""<article style="--ink:{color}">
+        <div>{glyph}{label}</div>
+        <strong>{value}</strong> <small>{suffix}</small>{sparkline(series, color, f"shade{i}")}</article>"""
+    st.html(f'<section class="metrics">{html}</section>')
+
+
+def price_chart(points, granularity):
+    dates = [p["bucket_start_utc"] for p in points]
+    up, down = "#34d4a6", "#ff6579"
+    fig = go.Figure(go.Candlestick(
+        x=dates, open=[p["open"] for p in points], high=[p["high"] for p in points],
+        low=[p["low"] for p in points], close=[p["close"] for p in points],
+        increasing=dict(line_color=up, fillcolor=up), decreasing=dict(line_color=down, fillcolor=down),
+        line_width=1.2, name="OHLC", showlegend=False,
+    ))
+    if any(p.get("ma_7") is not None for p in points):
+        fig.add_scatter(x=dates, y=[p.get("ma_7") for p in points], mode="lines",
+                        name="MA 7", line=dict(color="#559cff", width=2))
+    last = points[-1]
+    color = up if last["close"] >= last["open"] else down
+    fig.add_hline(y=last["close"], line_color=color, line_dash="dot", line_width=1)
+    fig.add_annotation(xref="paper", x=1, xanchor="left", y=last["close"], showarrow=False,
+                       text=format_number(last["close"]), bgcolor=color, borderpad=4, font=dict(color="#070a10", family="Consolas", size=13))
+    fig.update_layout(
+        template="plotly_dark", paper_bgcolor="#0e1521", plot_bgcolor="#0e1521",
+        font=dict(color="#bfcee4", family="Consolas, monospace", size=13),
+        hoverlabel=dict(bgcolor="#182941", font_color="#f2f6ff", bordercolor="#477aba"),
+        height=410, margin=dict(l=6, r=80, t=8, b=32), hovermode="x",
+        xaxis=dict(rangeslider_visible=False, gridcolor="#19263a", nticks=6,
+                   tickformat="%d/%m/%y" if granularity != "12h" else "%d/%m<br>%H:%M"),
+        yaxis=dict(side="right", gridcolor="#233149", tickformat=",.2f", zeroline=False),
+        legend=dict(orientation="h", y=1.02, x=0, yanchor="bottom"),
+    )
+    st.plotly_chart(fig, use_container_width=True, theme=None, config={"displaylogo": False})
+
+
+st.set_page_config(page_title="Commodity Markets", page_icon="📊", layout="wide")
+styles = Path(__file__).with_name("style.css").read_text(encoding="utf-8")
+st.html(f"<style>{styles}</style>")
+with st.container(key="mast"):
+    brand, status, refresh = st.columns([7, 1.6, 1.3], vertical_alignment="center")
+    logo = icon("""<svg width="34" height="34" viewBox="0 0 34 34">
+    <rect width="34" height="34" rx="9" fill="#235fdb"/>
+    <path d="M9 24v-8m8 8V11m8 13V6" stroke="white" stroke-width="4" stroke-linecap="round"/>
+    </svg>""")
+    brand.html(f'<div class="brand">{logo}Commodity Markets</div>')
+    if refresh.button("Refresh", icon=":material/refresh:", use_container_width=True):
+        fetch.clear()
+    connection = status.empty()
+
+with st.container(key="intro"):
+    title, period = st.columns([2, 1], vertical_alignment="center")
+    title.html("<h1>Market overview</h1>")
+    dates_label = period.empty()
+
+with st.container(key="filters"):
+    asset_col, source, calendar = st.columns([2.3, 1, 1])
+    asset = asset_col.radio("Commodity", ASSETS.keys(), horizontal=True, label_visibility="collapsed")
+    symbol = ASSETS[asset]
+    feed = FEEDS[source.selectbox("Data source", list(FEEDS), label_visibility="collapsed")]
+    query = {"symbol": symbol, "feed": feed}
     monthly = []
     try:
-        monthly = api_request("/api/v1/monthly-summary", {"symbol": symbol, "feed": feed}).get("months", [])
+        with st.spinner("Loading available months…"):
+            monthly = fetch("monthly-summary", query).get("months", [])
     except RuntimeError as exc:
         st.warning(str(exc))
-    available_months = sorted({row["year_month"] for row in monthly if row.get("year_month")})
-    month_map = {"All Months": None, **{m: m for m in available_months}}
-    month = month_map[st.selectbox("Month Slice (UTC)", list(month_map), key=f"month_{symbol}_{feed}")]
-    st.caption("Nguồn hiển thị là nguồn chính; pipeline có thể dùng Tiingo dự phòng.")
-    if granularity == "weekly" and month:
-        st.caption("Tuần được lọc theo tháng chứa thời điểm bắt đầu tuần (UTC).")
+    months = sorted({row["year_month"] for row in monthly}, reverse=True)
+    month = calendar.selectbox("Month (UTC)", ["All months", *months],
+                               key=f"month_{symbol}_{feed}", label_visibility="collapsed")
+    month = month if month in months else None
 
-unit = "USD/share" if feed == "etf" else SPOT_UNITS[symbol]
-feed_label = f"ETF • {ETF_TICKERS[symbol]}" if feed == "etf" else "SPOT"
-
-with right:
-    points, analysis, health = [], None, {}
-    params = {"symbol": symbol, "feed": feed, "granularity": granularity}
+metrics = st.empty()
+with st.container(border=True, key="chart"):
+    with st.container(key="tools"):
+        heading, scale, export = st.columns([1.8, 1.45, .55], vertical_alignment="center")
+        granularity = TIMEFRAMES[scale.radio("Time frame", list(TIMEFRAMES), index=1,
+                                             horizontal=True, label_visibility="collapsed")]
+        chart_title = heading.empty()
+    params = dict(query, granularity=granularity)
     if month:
         params["month"] = month
-    try:
-        prices_response = api_request("/api/v1/prices", params)
-        points = prices_response.get("points", [])
-        unit = prices_response.get("unit") or unit
-    except RuntimeError as exc:
-        st.error(str(exc))
-    try:
-        analysis = api_request("/api/v1/analysis", params)
-    except RuntimeError as exc:
-        st.warning(str(exc))
-    try:
-        health = api_request("/api/v1/health")
-    except RuntimeError:
-        pass
-    if health and not health.get("database_configured"):
-        st.warning("API chưa cấu hình DATABASE_URL. Trạng thái cấu hình không xác nhận kết nối cơ sở dữ liệu.")
-
-    st.subheader(f"Graph — {selected_asset} [{feed_label}] ({timeframe_label})")
-    if points:
-        fig = go.Figure(go.Candlestick(x=[p["bucket_start_utc"] for p in points], open=[p["open"] for p in points], high=[p["high"] for p in points], low=[p["low"] for p in points], close=[p["close"] for p in points], name="OHLC"))
-        if any(p.get("ma_7") is not None for p in points):
-            fig.add_trace(go.Scatter(x=[p["bucket_start_utc"] for p in points], y=[p.get("ma_7") for p in points], mode="lines", name="MA 7"))
-        fig.update_layout(template="plotly_white", height=400, xaxis_title="Time (UTC)", yaxis_title=f"Price ({unit})", xaxis_rangeslider_visible=False)
-        st.plotly_chart(fig, use_container_width=True)
-        st.download_button("Tải dữ liệu giá CSV", rows_to_csv(points), file_name=f"prices_{symbol.lower()}_{feed}_{granularity}_{month or 'all'}.csv", mime="text/csv")
-    else:
-        st.info("Không có dữ liệu giá cho bộ lọc hiện tại.")
-
-    st.caption("MA7: trung bình tối đa 7 kỳ gần nhất, có thể gồm ít hơn 7 kỳ khi dữ liệu mới bắt đầu.")
-    st.subheader("Analysis")
-    st.caption("Volatility: độ lệch chuẩn mẫu của phần trăm thay đổi trong tối đa 7 kỳ gần nhất; không quy đổi theo năm.")
+    prices, analysis, health = {}, {}, {}
+    with st.spinner("Loading market data…"):
+        try:
+            prices = fetch("prices", params)
+        except RuntimeError as exc:
+            st.error(str(exc))
+        try:
+            analysis = fetch("analysis", params)
+        except RuntimeError as exc:
+            st.warning(str(exc))
+        try:
+            health = fetch("health")
+        except RuntimeError:
+            pass
+    connected = health.get("database_configured")
+    connection.html('<div class="online">Connected</div>' if connected else
+                    '<div class="offline">Disconnected</div>')
+    if health and not connected:
+        st.warning("The database is not configured.")
+    points = prices.get("points", [])
+    unit = prices.get("unit") or analysis.get("unit") or ("USD/share" if feed == "etf" else SPOT_UNITS[symbol])
+    ticker = ETF_TICKERS[symbol] if feed == "etf" else TICKERS[symbol]
+    chart_title.html(f'<div class="chart-title">{asset} <b>{ticker}</b> <span>{escape(unit)}</span></div>')
     if analysis:
-        cols = st.columns(4)
-        cols[0].metric(f"Latest Close ({analysis.get('unit') or unit})", format_number(analysis.get("latest_close")))
-        cols[1].metric("Period Return", format_number(analysis.get("period_return_pct"), "%"))
-        cols[2].metric("Volatility", format_number(analysis.get("rolling_volatility")))
-        cols[3].metric("Trend", analysis.get("trend_signal") or "N/A")
-        for bullet in analysis.get("summary_bullets", []):
-            st.write(f"• {bullet}")
+        with metrics.container():
+            overview(analysis, points, unit)
     else:
-        st.info("Chưa có dữ liệu phân tích cho bộ lọc hiện tại.")
+        metrics.info("No analysis is available for this selection.")
+    if points:
+        start, end = ["/".join(p["bucket_start_utc"][:10].split("-")[::-1]) for p in (points[0], points[-1])]
+        dates_label.html(f'<div class="dates">{start} – {end} &nbsp; UTC</div>')
+        export.download_button("Export CSV", rows_to_csv(points), icon=":material/download:",
+                               file_name=f"prices_{symbol.lower()}_{feed}_{granularity}_{month or 'all'}.csv",
+                               mime="text/csv", use_container_width=True)
+        price_chart(points, granularity)
+    elif prices:
+        st.info("No prices available. Try another month or data source.")
+    if granularity == "weekly" and month:
+        st.caption("Each week is included in the month it starts in (UTC).")
+    with st.expander("Data sources and indicator definitions"):
+        st.write("Spot prices come from Sifting.io and ETF prices from Alpaca. Tiingo is the backup source.")
+        st.write("MA 7 averages the last seven closing prices, or all available closes if there are fewer than seven. The trend compares the latest close with MA 7.")
+        st.write("Volatility is the sample standard deviation of percentage changes over the last seven periods or fewer. It is not annualized.")
 
-    st.subheader(f"Monthly summary ({unit})")
-    st.caption("Monthly return: thay đổi từ giá mở đầu tháng đến giá đóng cuối tháng.")
+with st.container(border=True, key="monthly"):
+    heading, download = st.columns([5, 1], vertical_alignment="center")
+    heading.html("<h2>Monthly summary</h2>")
+    st.caption(f"{unit} · Monthly return measures the change from the first open to the last close of the month.")
     if monthly:
-        st.table(monthly)
-        st.download_button("Tải tổng hợp tháng CSV", rows_to_csv(monthly), file_name=f"monthly_summary_{symbol.lower()}_{feed}.csv", mime="text/csv")
+        labels = {"year_month": "Month", "avg_close": "Average close", "min_low": "Low",
+                  "max_high": "High", "monthly_return_pct": "Return (%)", "data_points": "Data points"}
+        st.dataframe(monthly, column_order=list(labels), column_config=labels, use_container_width=True, hide_index=True)
+        download.download_button("Export CSV", rows_to_csv(monthly), icon=":material/download:",
+                                 file_name=f"monthly_summary_{symbol.lower()}_{feed}.csv",
+                                 mime="text/csv", use_container_width=True)
     else:
-        st.info("Chưa có dữ liệu tổng hợp theo tháng.")
+        st.info("No monthly summary is available.")
 
+with st.container(border=True, key="notes"):
+    st.html("<h2>Market insights</h2>")
+    if analysis:
+        bullets = analysis.get("summary_bullets", [])
+        st.markdown("\n".join(f"- {bullet.replace(f'Asset: {symbol} ', f'Asset: {asset} ')}" for bullet in bullets))
+    else:
+        st.caption("No insights are available for these filters.")
     if health.get("llm_enabled"):
-        if st.button("Generate Optional LLM Commentary"):
+        st.divider()
+        st.caption("AI commentary")
+        if st.button("Generate AI commentary", use_container_width=True):
             try:
-                result = api_request("/api/v1/analysis/llm", payload={"symbol": symbol, "feed": feed, "granularity": granularity, "month": month})
+                with st.spinner("Generating commentary…"):
+                    result = api_request("/api/v1/analysis/llm", payload={"symbol": symbol, "feed": feed, "granularity": granularity, "month": month})
                 commentary = result.get("commentary", "")
                 if not result.get("enabled"):
-                    st.info(commentary or "LLM chưa được bật.")
+                    st.info(commentary or "AI commentary is disabled.")
                 elif not commentary or commentary.startswith("Optional LLM service "):
-                    st.warning(commentary or "LLM chưa trả về bình luận.")
+                    st.warning(commentary or "The AI service returned no commentary.")
                 else:
                     st.write(commentary)
             except RuntimeError as exc:
