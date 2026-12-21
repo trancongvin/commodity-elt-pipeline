@@ -1,0 +1,56 @@
+name: Scheduled Daily Ingestion
+
+on:
+  schedule:
+    # Run daily at 01:00 UTC (08:00 GMT+7)
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+
+jobs:
+  ingest-to-neon:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ingestion dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r ingestion/requirements.txt
+
+      - name: Run 48h lookback ingestion to Neon
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SIFTING_API_KEY: ${{ secrets.SIFTING_API_KEY }}
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          TIINGO_API_KEY: ${{ secrets.TIINGO_API_KEY }}
+        run: |
+          if [ -z "$DATABASE_URL" ] || [ -z "$SIFTING_API_KEY" ] || [ -z "$ALPACA_API_KEY" ] || [ -z "$ALPACA_SECRET_KEY" ]; then
+            echo "Missing required GitHub Actions secrets (DATABASE_URL, SIFTING_API_KEY, ALPACA_API_KEY, ALPACA_SECRET_KEY)."
+            exit 1
+          fi
+
+          {
+            printf 'DATABASE_URL=%s\n' "$DATABASE_URL"
+            printf 'SIFTING_API_KEY=%s\n' "$SIFTING_API_KEY"
+            printf 'ALPACA_API_KEY=%s\n' "$ALPACA_API_KEY"
+            printf 'ALPACA_SECRET_KEY=%s\n' "$ALPACA_SECRET_KEY"
+            printf 'TIINGO_API_KEY=%s\n' "$TIINGO_API_KEY"
+          } > .env
+
+          START_DATE=$(date -u -d "2 days ago" +%F)
+          END_DATE=$(date -u +%F)
+          echo "Running ingestion window [$START_DATE, $END_DATE)..."
+
+          python -m ingestion.backfill --feed spot --start "$START_DATE" --end "$END_DATE" --execute
+          python -m ingestion.backfill --feed etf --start "$START_DATE" --end "$END_DATE" --execute
+
+      - name: Clean up temporary runner .env
+        if: always()
+        run: rm -f .env
